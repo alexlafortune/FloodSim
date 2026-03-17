@@ -1,0 +1,108 @@
+#pragma kernel UpdateFlowSimulation
+#pragma kernel UpdateStepArrays
+
+uint width, height;
+RWStructuredBuffer<float> arr, newArr, land;
+RWTexture2D<float4> renderTex;
+StructuredBuffer<float4> lerpColours;
+uint numLerpColours;
+float4 zeroColour, oneColour;
+uint randSeed;
+float globalWaterLevel, decayRate;
+
+uint indexFromXY(uint2 xy)
+{
+	return xy.y * width + xy.x;
+}
+
+uint Hash(uint x)
+{
+	x ^= x << 13;
+	x ^= x >> 17;
+	x ^= x << 5;
+	return x;
+}
+
+bool IsOutOfBounds(uint2 xy)
+{
+	return xy.x < 0 || xy.x >= width || xy.y < 0 || xy.y >= height;
+}
+
+float4 LerpColour(float x)
+{
+	if (x <= 0)
+		return zeroColour;
+	else if (x >= 1)
+		return oneColour;
+
+	return lerpColours[(int)(x * numLerpColours)];
+}
+
+float RandomFloat(uint seed)
+{
+	return Hash(randSeed + seed) * (1.0 / 4294967296.0); // 1 / 2^32
+}
+
+float WaterLevel(uint2 xy)
+{
+	if (IsOutOfBounds(xy))
+		return 0;
+	
+	uint i = indexFromXY(xy);	
+	return arr[i] > 0 ? land[i] + arr[i] : 0;
+}
+
+uint2 xyFromIndex(uint i)
+{
+	return uint2(i % width, i / width);
+}
+
+[numthreads(256,1,1)]
+void UpdateFlowSimulation(uint3 id : SV_DispatchThreadID)
+{
+	uint2 xy = xyFromIndex(id.x);
+	
+	// Update flow simulation
+	
+	uint2 neighbourXY;
+	float waterLevel = WaterLevel(xy);
+	float highestNeighbourLevel = waterLevel;
+	float neighbourLevel;
+	float delta = 0;
+	
+	newArr[id.x] = arr[id.x];
+	
+	highestNeighbourLevel = max(highestNeighbourLevel, WaterLevel(uint2(xy.x, xy.y + 1))); // N
+	highestNeighbourLevel = max(highestNeighbourLevel, WaterLevel(uint2(xy.x + 1, xy.y)));  // E
+	highestNeighbourLevel = max(highestNeighbourLevel, WaterLevel(uint2(xy.x, xy.y - 1)));  // S
+	highestNeighbourLevel = max(highestNeighbourLevel, WaterLevel(uint2(xy.x - 1, xy.y)));  // W
+	
+	if (RandomFloat(id.x) < 0.5f)  // randomly include diagonal neighbours for added randomness
+	{
+		highestNeighbourLevel = max(highestNeighbourLevel, WaterLevel(uint2(xy.x + 1, xy.y + 1)));  // NE
+		highestNeighbourLevel = max(highestNeighbourLevel, WaterLevel(uint2(xy.x + 1, xy.y - 1)));  // SW
+		highestNeighbourLevel = max(highestNeighbourLevel, WaterLevel(uint2(xy.x - 1, xy.y - 1)));  // SE
+		highestNeighbourLevel = max(highestNeighbourLevel, WaterLevel(uint2(xy.x - 1, xy.y + 1)));  // NW
+	}
+
+	if (highestNeighbourLevel > 0 && highestNeighbourLevel > land[id.x])
+	{
+		delta = highestNeighbourLevel - max(waterLevel, land[id.x]);
+		delta *= RandomFloat(id.x * id.x);
+		newArr[id.x] += delta;
+	}
+	
+	if (newArr[id.x] > 0 && newArr[id.x] + land[id.x] > globalWaterLevel)
+		newArr[id.x] -= decayRate;
+	
+	// Update render texture
+	
+	float4 lerpColour = LerpColour(newArr[id.x]);	
+	renderTex[xy] = lerp(lerpColour, float4(1, 1, 1, 1), delta * 1000);
+}
+
+[numthreads(256, 1, 1)]
+void UpdateStepArrays(uint3 id : SV_DispatchThreadID)
+{
+	arr[id.x] = newArr[id.x];
+}
